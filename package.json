@@ -1,0 +1,48 @@
+{
+  "name": "magpie-agy-balance",
+  "version": "0.1.0",
+  "description": "Magpie page plugin that reads Antigravity (agy CLI) quota only when you click Refresh",
+  "type": "module",
+  "main": "./index.mjs",
+  "files": [
+    "index.mjs",
+    "worker.mjs",
+    "lib",
+    "page",
+    "README.md"
+  ],
+  "keywords": [
+    "magpie",
+    "magpie-plugin",
+    "antigravity",
+    "agy",
+    "balance",
+    "quota"
+  ],
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/haohowhow/magpie-agy-balance.git"
+  },
+  "homepage": "https://github.com/haohowhow/magpie-agy-balance#readme",
+  "magpie": {
+    "name": "AGY Bridge 余额",
+    "summary": {
+      "en": "A page in Magpie's window: click Refresh to read Antigravity quota from the local agy CLI. It never refreshes on its own.",
+      "zh": "在 Magpie 窗口中加入「AGY Bridge 余额」页：只有手动点击「刷新余额」时才调用本机 agy CLI 读取 Antigravity 额度，不会自动刷新。"
+    },
+    "icon": "page/icon.svg",
+    "page": {
+      "title": "AGY Bridge 余额",
+      "titles": {
+        "zh": "AGY Bridge 余额",
+        "zh-TW": "AGY Bridge 餘額",
+        "en": "AGY Bridge Balance",
+        "ja": "AGY Bridge 残高",
+        "de": "AGY Bridge Guthaben"
+      },
+      "file": "page/index.html",
+      "icon": "page/icon.svg"
+    }
+  }
+}
