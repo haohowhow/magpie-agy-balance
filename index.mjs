@@ -48,6 +48,10 @@ function readRequest(raw) {
   return { id, at }
 }
 
+function requestExpired(request, now) {
+  return now - request.at > MAX_REQUEST_AGE_MS || request.at - now > FUTURE_SKEW_MS
+}
+
 function safeId(id) {
   return String(id).replace(/[^a-zA-Z0-9_-]/g, "_").slice(0, 80) || "request"
 }
@@ -104,6 +108,15 @@ function workerAlive(stateDir, requestId) {
   }
 }
 
+function resolveAccounts({ env, home, options }) {
+  try {
+    return discoverAccounts({ env, home, options })
+  } catch (error) {
+    console.error("[magpie-agy-balance] account discovery failed:", error?.message || error)
+    return [{ id: "local", label: "本机 agy 登录", home: null }]
+  }
+}
+
 function launchWorker({ stateDir, taskFile, logFile }) {
   fs.mkdirSync(stateDir, { recursive: true })
   const fd = fs.openSync(logFile, "a")
@@ -151,18 +164,21 @@ async function handleLoad(options) {
   const nowIso = new Date(now).toISOString()
 
   if (request.id !== state.handledRequestId) {
-    if (now - request.at > MAX_REQUEST_AGE_MS || request.at - now > FUTURE_SKEW_MS) {
+    if (requestExpired(request, now)) {
       writeJsonAtomic(stateFile, { ...state, handledRequestId: request.id, handledAt: nowIso, lastSnapshot: prev })
       writePageData(PAGE_DATA_FILE, {
         ...prev,
         state: "expired",
         requestId: request.id,
-        at: nowIso,
-        durationMs: null,
+        at: prev.at || nowIso,
+        durationMs: prev.durationMs ?? null,
+        progress: null,
         error: "刷新请求已过去太久，未执行。请重新点击「刷新余额」。",
       })
       return
     }
+
+    const accounts = resolveAccounts({ env, home, options })
 
     // Claim the request before starting anything, so repeated host starts
     // with the same options cannot run the same click again.
@@ -171,19 +187,18 @@ async function handleLoad(options) {
       ...prev,
       state: "refreshing",
       requestId: request.id,
-      at: nowIso,
+      at: prev.at || null,
       startedAt: nowIso,
-      durationMs: null,
+      durationMs: prev.durationMs ?? null,
+      progress: {
+        completed: 0,
+        total: accounts.length,
+        currentId: accounts[0]?.id || null,
+        currentLabel: accounts[0]?.label || null,
+      },
       error: null,
     })
 
-    let accounts
-    try {
-      accounts = discoverAccounts({ env, home, options })
-    } catch (error) {
-      console.error("[magpie-agy-balance] account discovery failed:", error?.message || error)
-      accounts = [{ id: "local", label: "本机 agy 登录", home: null }]
-    }
     const agyPath = findAgy({ optionPath: options.agyPath, env, home })
     const taskFile = path.join(stateDir, `task-${safeId(request.id)}.json`)
     writeJsonAtomic(taskFile, {
@@ -204,20 +219,42 @@ async function handleLoad(options) {
     ["done", "error", "expired"].includes(pageSnap.state)
   if (finished) return
 
+  // Never resurrect an ancient unfinished request on later Magpie restarts.
+  if (requestExpired(request, now)) {
+    writePageData(PAGE_DATA_FILE, {
+      ...prev,
+      state: "expired",
+      requestId: request.id,
+      at: prev.at || nowIso,
+      durationMs: prev.durationMs ?? null,
+      progress: null,
+      error: "上次刷新请求已过期，未继续执行。请重新点击「刷新余额」。",
+    })
+    return
+  }
+
+  if (workerAlive(stateDir, request.id)) return
+
+  const accounts = resolveAccounts({ env, home, options })
+
   if (!pageSnap || pageSnap.requestId !== request.id) {
     // The host stopped after claiming but before/while publishing data.js.
     writePageData(PAGE_DATA_FILE, {
       ...prev,
       state: "refreshing",
       requestId: request.id,
-      at: nowIso,
+      at: prev.at || null,
       startedAt: nowIso,
-      durationMs: null,
+      durationMs: prev.durationMs ?? null,
+      progress: {
+        completed: 0,
+        total: accounts.length,
+        currentId: accounts[0]?.id || null,
+        currentLabel: accounts[0]?.label || null,
+      },
       error: null,
     })
   }
-
-  if (workerAlive(stateDir, request.id)) return
 
   // The detached worker is gone but the request never finished (crash or
   // reboot): start a replacement. The worker's lock keeps this single-run.
@@ -225,12 +262,6 @@ async function handleLoad(options) {
   try {
     if (!fs.statSync(taskFile).isFile()) throw new Error("missing task file")
   } catch {
-    let accounts
-    try {
-      accounts = discoverAccounts({ env, home, options })
-    } catch {
-      accounts = [{ id: "local", label: "本机 agy 登录", home: null }]
-    }
     writeJsonAtomic(taskFile, {
       request,
       stateFile,

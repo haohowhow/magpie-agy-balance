@@ -1,8 +1,8 @@
 // Detached refresh worker for magpie-agy-balance. Started by index.mjs after
 // a manual click, one task file per click. It survives Magpie restarting the
 // plugin host, holds a per-request lock so duplicate host starts cannot run
-// `agy usage` twice, and publishes the result into page/data.js only while
-// its request is still the newest one.
+// `agy usage` twice, and publishes progressive and final snapshots into
+// page/data.js only while its request is still the newest one.
 
 import fs from "node:fs"
 import path from "node:path"
@@ -79,65 +79,70 @@ function brief(text, limit = 300) {
   return line.replace(/[\u0000-\u001f\u007f]/g, " ").slice(0, limit)
 }
 
-async function refreshAccounts({ accounts, agyPath, timeoutMs }) {
-  const results = []
-  const list = Array.isArray(accounts) ? accounts : []
-  // Sequential on purpose: each agy process is large, and concurrent usage
-  // reads would compete for the same account's sign-in refresh.
-  for (const account of list) {
-    const t0 = Date.now()
-    if (!agyPath) {
-      results.push({
-        id: account.id,
-        label: account.label,
-        ok: false,
-        durationMs: Date.now() - t0,
-        error: "未找到 agy CLI。请先在 Magpie 的 Antigravity 插件登录，或在插件选项里设置 agyPath。",
-      })
-      continue
-    }
-    const run = await runAgyUsage({ agyPath, home: account.home, env: process.env, timeoutMs })
-    const durationMs = Date.now() - t0
-    if (run.timedOut) {
-      results.push({
-        id: account.id,
-        label: account.label,
-        ok: false,
-        durationMs,
-        error: `agy usage 超时（超过 ${Math.round(timeoutMs / 1000)} 秒）`,
-      })
-      continue
-    }
-    if (run.error) {
-      results.push({ id: account.id, label: account.label, ok: false, durationMs, error: run.error })
-      continue
-    }
-    if (run.code !== 0) {
-      const detail = brief(run.stderr || run.stdout)
-      results.push({
-        id: account.id,
-        label: account.label,
-        ok: false,
-        durationMs,
-        error: `agy usage 退出码 ${run.code}${detail ? `：${detail}` : ""}`,
-      })
-      continue
-    }
-    try {
-      const parsed = parseUsageOutput(run.stdout)
-      results.push({ id: account.id, label: account.label, ok: true, durationMs, pools: parsed.pools })
-    } catch (error) {
-      const detail = brief(run.stdout || run.stderr)
-      results.push({
-        id: account.id,
-        label: account.label,
-        ok: false,
-        durationMs,
-        error: `${error?.message || error}${detail ? `：${detail}` : ""}`,
-      })
+function isCurrentRequest(stateFile, requestId) {
+  const state = readJson(stateFile, {}) || {}
+  return state.handledRequestId === requestId
+}
+
+function mergeProgressAccounts(list, completedResults, prevById) {
+  const doneById = new Map(completedResults.map((item) => [item.id, item]))
+  return list.map((account) => {
+    const fresh = doneById.get(account.id)
+    if (fresh) return { ...fresh, fresh: true }
+    const prev = prevById.get(account.id)
+    if (prev) return { ...prev, pending: true }
+    return { id: account.id, label: account.label, pending: true }
+  })
+}
+
+async function readSingleAccount({ account, agyPath, timeoutMs }) {
+  const t0 = Date.now()
+  if (!agyPath) {
+    return {
+      id: account.id,
+      label: account.label,
+      ok: false,
+      durationMs: Date.now() - t0,
+      error: "未找到 agy CLI。请先在 Magpie 的 Antigravity 插件登录，或在插件选项里设置 agyPath。",
     }
   }
-  return results
+  const run = await runAgyUsage({ agyPath, home: account.home, env: process.env, timeoutMs })
+  const durationMs = Date.now() - t0
+  if (run.timedOut) {
+    return {
+      id: account.id,
+      label: account.label,
+      ok: false,
+      durationMs,
+      error: `agy usage 超时（超过 ${Math.round(timeoutMs / 1000)} 秒）`,
+    }
+  }
+  if (run.error) {
+    return { id: account.id, label: account.label, ok: false, durationMs, error: run.error }
+  }
+  if (run.code !== 0) {
+    const detail = brief(run.stderr || run.stdout)
+    return {
+      id: account.id,
+      label: account.label,
+      ok: false,
+      durationMs,
+      error: `agy usage 退出码 ${run.code}${detail ? `：${detail}` : ""}`,
+    }
+  }
+  try {
+    const parsed = parseUsageOutput(run.stdout)
+    return { id: account.id, label: account.label, ok: true, durationMs, pools: parsed.pools }
+  } catch (error) {
+    const detail = brief(run.stdout || run.stderr)
+    return {
+      id: account.id,
+      label: account.label,
+      ok: false,
+      durationMs,
+      error: `${error?.message || error}${detail ? `：${detail}` : ""}`,
+    }
+  }
 }
 
 async function main() {
@@ -155,28 +160,47 @@ async function main() {
     let state = readJson(stateFile, {}) || {}
     if (state.handledRequestId !== request.id) return
 
-    let pageSnap = parseSnapshotFile(pageDataFile)
+    const pageSnap = parseSnapshotFile(pageDataFile)
     if (pageSnap && pageSnap.requestId === request.id && ["done", "error", "expired"].includes(pageSnap.state)) return
+
+    const baseSnap = (state.lastSnapshot && Array.isArray(state.lastSnapshot.accounts))
+      ? state.lastSnapshot
+      : (pageSnap || { accounts: [] })
+    const prevById = new Map((baseSnap.accounts || []).map((item) => [item.id, item]))
+    const list = Array.isArray(accounts) ? accounts : []
+    const effectiveTimeout = Number.isFinite(Number(timeoutMs)) && Number(timeoutMs) >= 1000 ? Number(timeoutMs) : 45_000
 
     const started = Date.now()
     const startedIso = new Date(started).toISOString()
-    if (!pageSnap || pageSnap.requestId !== request.id || pageSnap.state !== "refreshing") {
+    const results = []
+
+    const publishProgress = (currentAccount) => {
+      if (!isCurrentRequest(stateFile, request.id)) return false
       writePageData(pageDataFile, {
-        ...(pageSnap || { accounts: [] }),
         state: "refreshing",
         requestId: request.id,
-        at: startedIso,
+        at: baseSnap.at || null,
         startedAt: startedIso,
-        durationMs: null,
+        durationMs: baseSnap.durationMs ?? null,
+        progress: {
+          completed: results.length,
+          total: list.length,
+          currentId: currentAccount?.id || null,
+          currentLabel: currentAccount?.label || null,
+        },
+        accounts: mergeProgressAccounts(list, results, prevById),
         error: null,
       })
+      return true
     }
 
-    const results = await refreshAccounts({
-      accounts,
-      agyPath,
-      timeoutMs: Number.isFinite(Number(timeoutMs)) && Number(timeoutMs) >= 1000 ? Number(timeoutMs) : 45_000,
-    })
+    // Sequential on purpose: each agy process is large, and concurrent usage
+    // reads would compete for the same account's sign-in refresh.
+    for (const account of list) {
+      if (!publishProgress(account)) return
+      const result = await readSingleAccount({ account, agyPath, timeoutMs: effectiveTimeout })
+      results.push(result)
+    }
 
     const snapshot = {
       state: "done",
@@ -202,13 +226,16 @@ async function main() {
     try {
       const state = readJson(stateFile, {}) || {}
       if (state.handledRequestId === request.id) {
-        const prev = parseSnapshotFile(pageDataFile) || { accounts: [] }
+        const prev = (state.lastSnapshot && Array.isArray(state.lastSnapshot.accounts))
+          ? state.lastSnapshot
+          : (parseSnapshotFile(pageDataFile) || { accounts: [] })
         writePageData(pageDataFile, {
           ...prev,
           state: "error",
           requestId: request.id,
           at: new Date().toISOString(),
           durationMs: null,
+          progress: null,
           error: `刷新失败：${error?.message || error}`,
         })
       }

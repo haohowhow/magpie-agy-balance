@@ -6,6 +6,7 @@ import path from "node:path"
 import { fileURLToPath, pathToFileURL } from "node:url"
 
 import { discoverAccounts } from "../lib/accounts.mjs"
+import { writePageData } from "../lib/files.mjs"
 import { agyUsageEnv, normalizePoolName, normalizeWindowName, parseUsageOutput } from "../lib/usage.mjs"
 
 const HERE = path.dirname(fileURLToPath(import.meta.url))
@@ -62,6 +63,29 @@ test("agyUsageEnv keeps MAGPIE secrets out and pins secondary accounts to file s
   assert.equal(env.HOME, "/state/accounts/abc12345")
   assert.match(env.SSH_CONNECTION, /^127\.0\.0\.1 /)
   assert.equal(env.AGY_CLI_DISABLE_AUTO_UPDATE, "true")
+})
+
+test("writePageData produces pure ASCII JS so base64 data: scripts never mojibake", () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "agy-bal-files-"))
+  try {
+    const file = path.join(dir, "data.js")
+    writePageData(file, { state: "error", requestId: "r1", error: "刷新失败：未找到 <agy>", accounts: [] })
+    const raw = fs.readFileSync(file, "utf8")
+    assert.equal(/[^\x00-\x7f]/.test(raw), false, "output should contain only ASCII bytes")
+    assert.equal(raw.includes("<agy>"), false, "angle brackets should be escaped")
+    const match = /globalThis\.AGY_BALANCE\s*=\s*(\{.*\})\s*;?\s*$/s.exec(raw)
+    assert.ok(match)
+    assert.equal(JSON.parse(match[1]).error, "刷新失败：未找到 <agy>")
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test("page/app.js uses appendChild script reload instead of location.reload", () => {
+  const src = fs.readFileSync(path.join(ROOT, "page", "app.js"), "utf8")
+  const codeOnly = src.replace(/\/\*[\s\S]*?\*\//g, "").replace(/\/\/.*$/gm, "")
+  assert.equal(/\blocation\.reload\s*\(/.test(codeOnly), false, "must never call location.reload()")
+  assert.match(codeOnly, /document\.head\.appendChild\s*\(/, "must use appendChild for bridge.js interception")
 })
 
 test("discoverAccounts reads agy-cli accounts from plugin-auth and falls back to local", () => {
@@ -159,6 +183,16 @@ printf '%s\\n' 'Gemini Models	Weekly Limit Remaining	71%	2026-12-21T02:55:50Z' '
     await plugin({}, { request: { id: "req-old", action: "refresh", at: Date.now() - 20 * 60_000 }, agyPath: fakeAgy, timeoutMs: 5000 })
     await waitFor(() => readSnapshot()?.state === "expired", "stale request expiry")
     assert.equal(readSnapshot().requestId, "req-old")
+    assert.equal(fs.readFileSync(counterFile, "utf8").trim().split("\n").length, 1)
+
+    // A previously claimed but unfinished ancient request also expires on restart instead of resurrecting.
+    const stateFile = path.join(dir, "state", "magpie-agy-balance", "state.json")
+    const state = JSON.parse(fs.readFileSync(stateFile, "utf8"))
+    state.handledRequestId = "req-abandoned"
+    fs.writeFileSync(stateFile, JSON.stringify(state))
+    writePageData(dataFile, { ...first, state: "refreshing", requestId: "req-abandoned" })
+    await plugin({}, { request: { id: "req-abandoned", action: "refresh", at: Date.now() - 20 * 60_000 }, agyPath: fakeAgy, timeoutMs: 5000 })
+    await waitFor(() => readSnapshot()?.state === "expired" && readSnapshot()?.requestId === "req-abandoned", "abandoned request expiry")
     assert.equal(fs.readFileSync(counterFile, "utf8").trim().split("\n").length, 1)
   } finally {
     for (const [key, value] of Object.entries(savedEnv)) {

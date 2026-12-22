@@ -1,6 +1,6 @@
 {
   "name": "magpie-agy-balance",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Magpie page plugin that reads Antigravity (agy CLI) quota only when you click Refresh",
   "type": "module",
   "main": "./index.mjs",
